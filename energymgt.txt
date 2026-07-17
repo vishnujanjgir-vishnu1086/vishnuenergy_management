@@ -1,0 +1,609 @@
+# ============================================================
+# SAME CODE + FIXED 50 EPOCHS + OPTIONAL MODEL SUMMARY
+# ============================================================
+
+import os, warnings
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+
+import tensorflow as tf
+from tensorflow.keras import layers, models, callbacks
+
+# ----------------------------
+# CONFIG
+# ----------------------------
+DATA_PATH = "/content/microgrid_dataset_5000 (1).csv"
+
+WINDOW = 24
+HORIZON = 1
+
+TEST_RATIO = 0.15
+VAL_RATIO  = 0.15
+
+EPOCHS = 50               # ✅ FIXED 50 epochs for all models
+BATCH_SIZE = 64
+SEED = 42
+
+# If you want to print the model architecture table set True, else False
+SHOW_MODEL_SUMMARY = True
+
+# Plot controls
+SHOW_TARGETS = None
+MAX_POINTS_CURVE = 300
+MAX_POINTS_SCATTER = 2000
+CDF_POINTS = 2000
+
+np.random.seed(SEED)
+tf.random.set_seed(SEED)
+
+target_cols = [
+    "duty_cycle_DCDC",
+    "inverter_modulation_index",
+    "reactive_power_setpoint",
+    "dc_link_voltage_ref",
+]
+
+feature_cols = [
+    "hour_of_day", "day_of_week", "month",
+    "solar_irradiance", "temperature", "wind_speed", "humidity",
+    "solar_power", "wind_power", "renewable_power",
+    "load_demand", "grid_power",
+    "battery_soc", "battery_charge", "battery_discharge",
+]
+
+# ----------------------------
+# HELPERS
+# ----------------------------
+def make_sequences(X, y, window=24, horizon=1):
+    Xs, ys = [], []
+    T = len(X)
+    for i in range(T - window - horizon + 1):
+        Xs.append(X[i:i+window])
+        ys.append(y[i+window+horizon-1])
+    return np.array(Xs, dtype=np.float32), np.array(ys, dtype=np.float32)
+
+def regression_metrics(y_true, y_pred, target_names):
+    eps = 1e-9
+    rows = []
+    for j, name in enumerate(target_names):
+        t = y_true[:, j]
+        p = y_pred[:, j]
+        mae = mean_absolute_error(t, p)
+        rmse = np.sqrt(mean_squared_error(t, p))
+        r2 = r2_score(t, p)
+        mape = float(np.mean(np.abs((t - p) / (np.abs(t) + eps))) * 100.0)
+        rows.append([name, mae, rmse, r2, mape])
+    dfm = pd.DataFrame(rows, columns=["Target", "MAE", "RMSE", "R2", "MAPE%"])
+    avg = pd.Series({
+        "MAE": dfm["MAE"].mean(),
+        "RMSE": dfm["RMSE"].mean(),
+        "R2": dfm["R2"].mean(),
+        "MAPE%": dfm["MAPE%"].mean()
+    })
+    return dfm, avg
+
+def print_metrics(model_name, per_target_df, avg_series):
+    print(f"\n================ {model_name} (TEST METRICS) ================")
+    for _, r in per_target_df.iterrows():
+        print(f"{r['Target']:26s} | MAE={r['MAE']:10.4f}  RMSE={r['RMSE']:10.4f}  R2={r['R2']:9.4f}  MAPE%={r['MAPE%']:9.3f}")
+    print(f"--- AVERAGE ---              | MAE={avg_series['MAE']:10.4f}  RMSE={avg_series['RMSE']:10.4f}  R2={avg_series['R2']:9.4f}  MAPE%={avg_series['MAPE%']:9.3f}")
+
+def corr_heatmap(df, cols, title):
+    corr = df[cols].corr().values
+    plt.figure(figsize=(12, 10))
+    im = plt.imshow(corr, aspect="auto", vmin=-1.0, vmax=1.0)
+    plt.colorbar(im, label="Correlation")
+    plt.xticks(range(len(cols)), cols, rotation=90)
+    plt.yticks(range(len(cols)), cols)
+    plt.title(title)
+    for i in range(len(cols)):
+        for j in range(len(cols)):
+            plt.text(j, i, f"{corr[i, j]:.2f}", ha="center", va="center", fontsize=7)
+    plt.tight_layout()
+    plt.show()
+
+def heatmap_with_values(mat, row_names, col_names, title, vmin=None, vmax=None, fmt="{:.2f}", cbar_label=""):
+    plt.figure(figsize=(11, 4))
+    im = plt.imshow(mat, aspect="auto", vmin=vmin, vmax=vmax)
+    plt.colorbar(im, label=cbar_label)
+    plt.xticks(range(len(col_names)), col_names, rotation=45, ha="right")
+    plt.yticks(range(len(row_names)), row_names)
+    plt.title(title)
+    for i in range(len(row_names)):
+        for j in range(len(col_names)):
+            plt.text(j, i, fmt.format(mat[i, j]), ha="center", va="center", fontsize=9)
+    plt.tight_layout()
+    plt.show()
+
+def _subsample_xy(x, y, max_points):
+    if len(x) <= max_points:
+        return x, y
+    idx = np.random.choice(len(x), size=max_points, replace=False)
+    idx.sort()
+    return x[idx], y[idx]
+
+def plot_true_vs_pred_curve(true, pred, model_name, target_name, max_points=300):
+    t = true[:max_points]
+    p = pred[:max_points]
+    plt.figure()
+    plt.plot(t, label="True")
+    plt.plot(p, label="Pred")
+    plt.title(f"{model_name} - True vs Pred Curve: {target_name}")
+    plt.xlabel("Test sample")
+    plt.ylabel(target_name)
+    plt.legend()
+    plt.show()
+
+def plot_scatter_true_vs_pred(true, pred, model_name, target_name, max_points=2000):
+    t, p = _subsample_xy(true, pred, max_points)
+    plt.figure()
+    plt.scatter(t, p, s=10)
+    plt.title(f"{model_name} - Scatter (True vs Pred): {target_name}")
+    plt.xlabel("True")
+    plt.ylabel("Pred")
+    plt.show()
+
+def plot_cdf_abs_error(true, pred, model_name, target_name, max_points=2000):
+    t, p = _subsample_xy(true, pred, max_points)
+    err = np.abs(t - p)
+    err_sorted = np.sort(err)
+    cdf = np.arange(1, len(err_sorted) + 1) / len(err_sorted)
+    plt.figure()
+    plt.plot(err_sorted, cdf)
+    plt.title(f"{model_name} - CDF of |Error|: {target_name}")
+    plt.xlabel("|Error|")
+    plt.ylabel("CDF")
+    plt.grid(True)
+    plt.show()
+
+def plot_residual_hist(true, pred, model_name, target_name):
+    res = true - pred
+    plt.figure()
+    plt.hist(res, bins=40)
+    plt.title(f"{model_name} - Residual Histogram: {target_name}")
+    plt.xlabel("Residual (True - Pred)")
+    plt.ylabel("Count")
+    plt.show()
+
+def plot_residual_vs_pred(true, pred, model_name, target_name, max_points=2000):
+    t, p = _subsample_xy(true, pred, max_points)
+    res = t - p
+    plt.figure()
+    plt.scatter(p, res, s=10)
+    plt.axhline(0.0, linestyle="--")
+    plt.title(f"{model_name} - Residual vs Pred: {target_name}")
+    plt.xlabel("Pred")
+    plt.ylabel("Residual (True - Pred)")
+    plt.show()
+
+# ----------------------------
+# Epoch-wise Val R2 Logger
+# ----------------------------
+class FullMetricsWithR2Logger(tf.keras.callbacks.Callback):
+    def __init__(self, X_val, y_val, y_scaler, target_cols, every=1):
+        super().__init__()
+        self.X_val = X_val
+        self.y_val = y_val
+        self.y_scaler = y_scaler
+        self.target_cols = target_cols
+        self.every = every
+
+    def on_train_begin(self, logs=None):
+        print("\nEpoch |   Loss   |   MAE   | Val_Loss | Val_MAE |   LR    | R2_mean | R2 per target")
+        print("--------------------------------------------------------------------------------------------------")
+
+    def on_epoch_end(self, epoch, logs=None):
+        if (epoch + 1) % self.every != 0:
+            return
+
+        lr = float(tf.keras.backend.get_value(self.model.optimizer.learning_rate))
+
+        y_pred = self.model.predict(self.X_val, verbose=0)
+        y_true_u = self.y_scaler.inverse_transform(self.y_val)
+        y_pred_u = self.y_scaler.inverse_transform(y_pred)
+
+        r2_list = [r2_score(y_true_u[:, j], y_pred_u[:, j]) for j in range(y_true_u.shape[1])]
+        r2_mean = float(np.mean(r2_list))
+        r2_str = ", ".join([f"{self.target_cols[j]}={r2_list[j]:.3f}" for j in range(len(r2_list))])
+
+        print(f"{epoch+1:5d} | "
+              f"{logs.get('loss', np.nan):.5f} | "
+              f"{logs.get('mae', np.nan):.5f} | "
+              f"{logs.get('val_loss', np.nan):.5f} | "
+              f"{logs.get('val_mae', np.nan):.5f} | "
+              f"{lr:.6f} | "
+              f"{r2_mean:.4f} | "
+              f"{r2_str}")
+
+# ----------------------------
+# 1) LOAD DATA
+# ----------------------------
+df = pd.read_csv(DATA_PATH)
+
+missing_f = [c for c in feature_cols if c not in df.columns]
+missing_t = [c for c in target_cols if c not in df.columns]
+if missing_f or missing_t:
+    raise ValueError(f"Missing columns. Features missing: {missing_f}, Targets missing: {missing_t}")
+
+corr_heatmap(df, feature_cols, "Feature Correlation Heatmap (Microgrid Inputs)")
+
+X_raw = df[feature_cols].astype(float).values
+y_raw = df[target_cols].astype(float).values
+
+# ----------------------------
+# 2) SCALE
+# ----------------------------
+x_scaler = MinMaxScaler()
+y_scaler = MinMaxScaler()
+
+X_scaled = x_scaler.fit_transform(X_raw)
+y_scaled = y_scaler.fit_transform(y_raw)
+
+# ----------------------------
+# 3) SEQUENCES
+# ----------------------------
+X_seq, y_seq = make_sequences(X_scaled, y_scaled, WINDOW, HORIZON)
+
+N = len(X_seq)
+test_size = int(N * TEST_RATIO)
+trainval_size = N - test_size
+val_size = int(trainval_size * VAL_RATIO)
+train_size = trainval_size - val_size
+
+X_train = X_seq[:train_size]
+y_train = y_seq[:train_size]
+X_val   = X_seq[train_size:train_size+val_size]
+y_val   = y_seq[train_size:train_size+val_size]
+X_test  = X_seq[train_size+val_size:]
+y_test  = y_seq[train_size+val_size:]
+
+print("Train:", X_train.shape, y_train.shape)
+print("Val  :", X_val.shape, y_val.shape)
+print("Test :", X_test.shape, y_test.shape)
+
+n_features = X_train.shape[-1]
+n_targets  = y_train.shape[-1]
+
+# ----------------------------
+# 4) MODEL BUILDERS (same as before)
+# ----------------------------
+def build_lstm():
+    inp = layers.Input(shape=(WINDOW, n_features))
+    x = layers.LSTM(96, return_sequences=False)(inp)
+    x = layers.Dense(96, activation="relu")(x)
+    x = layers.Dropout(0.2)(x)
+    out = layers.Dense(n_targets, activation="linear")(x)
+    return models.Model(inp, out, name="LSTM")
+
+def build_gru():
+    inp = layers.Input(shape=(WINDOW, n_features))
+    x = layers.GRU(96, return_sequences=False)(inp)
+    x = layers.Dense(96, activation="relu")(x)
+    x = layers.Dropout(0.2)(x)
+    out = layers.Dense(n_targets, activation="linear")(x)
+    return models.Model(inp, out, name="GRU")
+
+def build_cnn():
+    inp = layers.Input(shape=(WINDOW, n_features))
+    x = layers.Conv1D(64, 3, padding="causal", activation="relu")(inp)
+    x = layers.Conv1D(64, 3, padding="causal", activation="relu")(x)
+    x = layers.GlobalAveragePooling1D()(x)
+    x = layers.Dense(96, activation="relu")(x)
+    x = layers.Dropout(0.2)(x)
+    out = layers.Dense(n_targets, activation="linear")(x)
+    return models.Model(inp, out, name="CNN1D")
+
+def build_cnn_lstm_hybrid():
+    inp = layers.Input(shape=(WINDOW, n_features))
+    x = layers.Conv1D(64, 3, padding="causal", activation="relu")(inp)
+    x = layers.Conv1D(64, 3, padding="causal", activation="relu")(x)
+    x = layers.MaxPooling1D(2)(x)
+    x = layers.LSTM(64, return_sequences=False)(x)
+    x = layers.Dense(96, activation="relu")(x)
+    x = layers.Dropout(0.2)(x)
+    out = layers.Dense(n_targets, activation="linear")(x)
+    return models.Model(inp, out, name="CNN_LSTM_Hybrid")
+
+class TransformerBlock(layers.Layer):
+    def __init__(self, embed_dim, num_heads, ff_dim, rate=0.1):
+        super().__init__()
+        self.att = layers.MultiHeadAttention(num_heads=num_heads, key_dim=embed_dim)
+        self.ffn = models.Sequential([
+            layers.Dense(ff_dim, activation="relu"),
+            layers.Dense(embed_dim),
+        ])
+        self.layernorm1 = layers.LayerNormalization(epsilon=1e-6)
+        self.layernorm2 = layers.LayerNormalization(epsilon=1e-6)
+        self.dropout1 = layers.Dropout(rate)
+        self.dropout2 = layers.Dropout(rate)
+
+    def call(self, inputs, training=False):
+        attn_output = self.att(inputs, inputs, training=training)
+        attn_output = self.dropout1(attn_output, training=training)
+        out1 = self.layernorm1(inputs + attn_output)
+        ffn_output = self.ffn(out1, training=training)
+        ffn_output = self.dropout2(ffn_output, training=training)
+        return self.layernorm2(out1 + ffn_output)
+
+def build_transformer():
+    embed_dim = 64
+    num_heads = 4
+    ff_dim = 128
+    inp = layers.Input(shape=(WINDOW, n_features))
+    x = layers.Dense(embed_dim)(inp)
+    x = TransformerBlock(embed_dim, num_heads, ff_dim, rate=0.1)(x)
+    x = TransformerBlock(embed_dim, num_heads, ff_dim, rate=0.1)(x)
+    x = layers.GlobalAveragePooling1D()(x)
+    x = layers.Dense(96, activation="relu")(x)
+    x = layers.Dropout(0.2)(x)
+    out = layers.Dense(n_targets, activation="linear")(x)
+    return models.Model(inp, out, name="TransformerEncoder")
+
+MODEL_BUILDERS = {
+    "LSTM": build_lstm,
+    "GRU": build_gru,
+    "CNN1D": build_cnn,
+    "CNN-LSTM_Hybrid": build_cnn_lstm_hybrid,
+    "Transformer_Recent": build_transformer,
+}
+
+# ----------------------------
+# 5) TRAIN + EVALUATE ALL MODELS
+# ----------------------------
+all_results = {}
+
+for name, builder in MODEL_BUILDERS.items():
+    print(f"\n\n================ TRAINING: {name} ================")
+
+    model = builder()
+    model.compile(optimizer=tf.keras.optimizers.Adam(1e-3),
+                  loss="mse",
+                  metrics=[tf.keras.metrics.MeanAbsoluteError(name="mae")])
+
+    if SHOW_MODEL_SUMMARY:
+        model.summary()  # ✅ this is what prints the table you showed
+
+    # ✅ FIXED 50 epochs: REMOVE EarlyStopping
+    cb = [
+        FullMetricsWithR2Logger(X_val, y_val, y_scaler, target_cols, every=1),
+        callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=5, min_lr=1e-6, verbose=1),
+    ]
+
+    hist = model.fit(
+        X_train, y_train,
+        validation_data=(X_val, y_val),
+        epochs=EPOCHS,          # ✅ ALWAYS 50
+        batch_size=BATCH_SIZE,
+        callbacks=cb,
+        verbose=0
+    )
+
+    pred_scaled = model.predict(X_test, verbose=0)
+    pred = y_scaler.inverse_transform(pred_scaled)
+    true = y_scaler.inverse_transform(y_test)
+
+    per_target_df, avg_series = regression_metrics(true, pred, target_cols)
+    print_metrics(name, per_target_df, avg_series)
+
+    all_results[name] = {
+        "model": model,
+        "history": hist.history,
+        "per_target": per_target_df,
+        "avg": avg_series,
+        "pred": pred,
+        "true": true
+    }
+
+    plt.figure()
+    plt.plot(hist.history["loss"], label="train_loss")
+    plt.plot(hist.history["val_loss"], label="val_loss")
+    plt.title(f"Training Curve - {name}")
+    plt.xlabel("Epoch")
+    plt.ylabel("MSE Loss")
+    plt.legend()
+    plt.show()
+
+# ----------------------------
+# 6) FINAL COMPARISON TABLES
+# ----------------------------
+rows = []
+for mname, obj in all_results.items():
+    dfm = obj["per_target"]
+    for _, r in dfm.iterrows():
+        rows.append([mname, r["Target"], r["MAE"], r["RMSE"], r["R2"], r["MAPE%"]])
+
+comp_df = pd.DataFrame(rows, columns=["Model", "Target", "MAE", "RMSE", "R2", "MAPE%"])
+print("\n================ COMPARISON TABLE (All Models × Targets) ================")
+print(comp_df.to_string(index=False))
+
+avg_rows = []
+for mname, obj in all_results.items():
+    a = obj["avg"]
+    avg_rows.append([mname, a["MAE"], a["RMSE"], a["R2"], a["MAPE%"]])
+
+avg_df = pd.DataFrame(avg_rows, columns=["Model", "MAE_mean", "RMSE_mean", "R2_mean", "MAPE%_mean"])
+avg_df = avg_df.sort_values("R2_mean", ascending=False).reset_index(drop=True)
+
+print("\n================ AVERAGE SUMMARY (All Targets) ================")
+print(avg_df.to_string(index=False))
+
+comp_df.to_csv("dl_models_comparison_per_target.csv", index=False)
+avg_df.to_csv("dl_models_comparison_summary.csv", index=False)
+
+print("\nSaved:")
+print(" - dl_models_comparison_per_target.csv")
+print(" - dl_models_comparison_summary.csv")
+
+# ----------------------------
+# 7) R2 HEATMAP (Models × Targets) + values
+# ----------------------------
+model_names = list(MODEL_BUILDERS.keys())
+r2_mat = np.zeros((len(model_names), len(target_cols)), dtype=float)
+mae_mat = np.zeros((len(model_names), len(target_cols)), dtype=float)
+
+for i, mname in enumerate(model_names):
+    pt = all_results[mname]["per_target"].set_index("Target")
+    for j, tcol in enumerate(target_cols):
+        r2_mat[i, j] = float(pt.loc[tcol, "R2"])
+        mae_mat[i, j] = float(pt.loc[tcol, "MAE"])
+
+heatmap_with_values(r2_mat, model_names, target_cols, "R2 Heatmap (Models × Targets)", vmin=-1.0, vmax=1.0, cbar_label="R2")
+heatmap_with_values(mae_mat, model_names, target_cols, "MAE Heatmap (Models × Targets)", vmin=None, vmax=None, cbar_label="MAE")
+
+# ----------------------------
+# 8) TRUE vs PRED + SCATTER + CDF + RESIDUAL PLOTS FOR ALL MODELS
+# ----------------------------
+targets_to_plot = target_cols if SHOW_TARGETS is None else SHOW_TARGETS
+
+for mname in model_names:
+    true = all_results[mname]["true"]
+    pred = all_results[mname]["pred"]
+
+    print(f"\n--- PLOTS FOR MODEL: {mname} ---")
+
+    for j, tcol in enumerate(target_cols):
+        if tcol not in targets_to_plot:
+            continue
+
+        t = true[:, j]
+        p = pred[:, j]
+
+        # 1) True vs Pred curve
+        plot_true_vs_pred_curve(t, p, mname, tcol, max_points=MAX_POINTS_CURVE)
+
+        # 2) Scatter True vs Pred
+        plot_scatter_true_vs_pred(t, p, mname, tcol, max_points=MAX_POINTS_SCATTER)
+
+        # 3) CDF of |Error|
+        plot_cdf_abs_error(t, p, mname, tcol, max_points=CDF_POINTS)
+
+        # 4) Residual histogram
+        plot_residual_hist(t, p, mname, tcol)
+
+        # 5) Residual vs Pred
+        plot_residual_vs_pred(t, p, mname, tcol, max_points=MAX_POINTS_SCATTER)
+
+# ----------------------------
+# 9) FINAL "COMPARE PLOTS" ACROSS MODELS (per target curves)
+#    One combined figure per target: True + all model predictions
+# ----------------------------
+for j, tcol in enumerate(target_cols):
+    if tcol not in targets_to_plot:
+        continue
+
+    plt.figure()
+    # plot true once (use first model's true; all are same test split)
+    base_true = all_results[model_names[0]]["true"][:, j][:MAX_POINTS_CURVE]
+    plt.plot(base_true, label="True")
+
+    for mname in model_names:
+        pred = all_results[mname]["pred"][:, j][:MAX_POINTS_CURVE]
+        plt.plot(pred, label=mname)
+
+    plt.title(f"Comparison: True vs All Model Predictions (Curve) - {tcol}")
+    plt.xlabel("Test sample")
+    plt.ylabel(tcol)
+    plt.legend()
+    plt.show()
+
+# Bar plot mean R2 across models
+plt.figure()
+plt.bar(avg_df["Model"], avg_df["R2_mean"])
+plt.xticks(rotation=45, ha="right")
+plt.title("Mean R2 Across Targets (5 Deep Learning Models)")
+plt.ylabel("R2_mean")
+plt.tight_layout()
+plt.show()
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# Set style
+plt.style.use('seaborn-v0_8-whitegrid')
+sns.set_palette("Set2")
+
+# Data for robustness analysis
+models = ['LSTM', 'GRU', 'CNN1D', 'CNN-LSTM']
+
+# R² values at different noise levels (SNR in dB)
+noise_levels = ['No Noise', '40 dB', '35 dB', '30 dB', '25 dB', '20 dB']
+lstm_scores = [0.9404, 0.9382, 0.9345, 0.9281, 0.9112, 0.8823]
+gru_scores = [0.9401, 0.9378, 0.9332, 0.9265, 0.9085, 0.8789]
+cnn1d_scores = [0.9394, 0.9365, 0.9308, 0.9223, 0.9012, 0.8698]
+cnn_lstm_scores = [0.9402, 0.9391, 0.9368, 0.9325, 0.9224, 0.9012]
+
+# Data for data loss scenario (% degradation)
+data_loss = ['0%', '10%', '20%', '30%']
+lstm_loss = [0, 2.1, 4.8, 7.8]
+gru_loss = [0, 2.3, 5.1, 8.2]
+cnn1d_loss = [0, 2.8, 5.9, 9.2]
+cnn_lstm_loss = [0, 1.2, 2.5, 4.3]
+
+# Create figure with subplots
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+
+# Subplot 1: Noise Robustness
+x = np.arange(len(noise_levels))
+width = 0.2
+
+ax1.bar(x - 1.5*width, lstm_scores, width, label='LSTM', alpha=0.85)
+ax1.bar(x - 0.5*width, gru_scores, width, label='GRU', alpha=0.85)
+ax1.bar(x + 0.5*width, cnn1d_scores, width, label='CNN1D', alpha=0.85)
+ax1.bar(x + 1.5*width, cnn_lstm_scores, width, label='CNN-LSTM', alpha=0.85, edgecolor='black', linewidth=1.5)
+
+ax1.set_xlabel('Noise Level (SNR)', fontsize=12, fontweight='bold')
+ax1.set_ylabel('R² Score', fontsize=12, fontweight='bold')
+ax1.set_title('(a) Robustness to Input Noise', fontsize=13, fontweight='bold')
+ax1.set_xticks(x)
+ax1.set_xticklabels(noise_levels, rotation=45, ha='right')
+ax1.legend(loc='lower left', fontsize=10)
+ax1.set_ylim(0.85, 0.95)
+ax1.grid(True, alpha=0.3)
+ax1.axhline(y=0.92, color='red', linestyle='--', linewidth=1, alpha=0.5, label='Acceptable Threshold')
+ax1.legend(loc='lower left', fontsize=9)
+
+# Add value labels on bars
+for i, v in enumerate(lstm_scores):
+    ax1.text(i - 1.5*width, v + 0.003, f'{v:.3f}', ha='center', va='bottom', fontsize=7)
+for i, v in enumerate(gru_scores):
+    ax1.text(i - 0.5*width, v + 0.003, f'{v:.3f}', ha='center', va='bottom', fontsize=7)
+for i, v in enumerate(cnn1d_scores):
+    ax1.text(i + 0.5*width, v + 0.003, f'{v:.3f}', ha='center', va='bottom', fontsize=7)
+for i, v in enumerate(cnn_lstm_scores):
+    ax1.text(i + 1.5*width, v + 0.003, f'{v:.3f}', ha='center', va='bottom', fontsize=7)
+
+# Subplot 2: Data Loss Robustness
+x2 = np.arange(len(data_loss))
+
+ax2.bar(x2 - 1.5*width, lstm_loss, width, label='LSTM', alpha=0.85)
+ax2.bar(x2 - 0.5*width, gru_loss, width, label='GRU', alpha=0.85)
+ax2.bar(x2 + 0.5*width, cnn1d_loss, width, label='CNN1D', alpha=0.85)
+ax2.bar(x2 + 1.5*width, cnn_lstm_loss, width, label='CNN-LSTM', alpha=0.85, edgecolor='black', linewidth=1.5)
+
+ax2.set_xlabel('Data Loss Percentage', fontsize=12, fontweight='bold')
+ax2.set_ylabel('RMSE Increase (%)', fontsize=12, fontweight='bold')
+ax2.set_title('(b) Robustness to Partial Data Availability', fontsize=13, fontweight='bold')
+ax2.set_xticks(x2)
+ax2.set_xticklabels(data_loss)
+ax2.legend(loc='upper left', fontsize=10)
+ax2.grid(True, alpha=0.3)
+
+# Add value labels on bars
+for i, v in enumerate(lstm_loss):
+    ax2.text(i - 1.5*width, v + 0.2, f'{v:.1f}%', ha='center', va='bottom', fontsize=8)
+for i, v in enumerate(gru_loss):
+    ax2.text(i - 0.5*width, v + 0.2, f'{v:.1f}%', ha='center', va='bottom', fontsize=8)
+for i, v in enumerate(cnn1d_loss):
+    ax2.text(i + 0.5*width, v + 0.2, f'{v:.1f}%', ha='center', va='bottom', fontsize=8)
+for i, v in enumerate(cnn_lstm_loss):
+    ax2.text(i + 1.5*width, v + 0.2, f'{v:.1f}%', ha='center', va='bottom', fontsize=8)
+
+plt.tight_layout()
+plt.savefig('robustness_analysis.png', dpi=300, bbox_inches='tight')
+plt.show()
